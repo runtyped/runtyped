@@ -208,6 +208,22 @@ export class HandlerRegistry<Ctx extends SerializerBuildContext = SerializerBuil
     }
 
     /**
+     * Whether building `type` runs `handler` alone: no decorator or class
+     * handler claims the type, and `handler` is the only handler for its kind.
+     * Hooks still wrap it; they always run the handler first.
+     */
+    dispatchesOnlyTo(type: Type, handler: TypeHandler<any, Ctx>): boolean {
+        for (const { predicate } of this.annotationHandlers) {
+            if (predicate(type)) return false;
+        }
+        if (type.kind === ReflectionKind.class && type.classType && this.classHandlers.has(type.classType)) {
+            return false;
+        }
+        const handlers = this.kindHandlers.get(type.kind);
+        return handlers !== undefined && handlers.length === 1 && handlers[0] === handler;
+    }
+
+    /**
      * Check if any handlers exist for a type.
      */
     has(type: Type): boolean {

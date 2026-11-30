@@ -20,7 +20,7 @@ import {
 } from '../reflection/type.js';
 import { ValidationErrorItem } from '../validator.js';
 // Initialize the default serializer with handlers
-import { registerDefaultHandlers, registerTypeGuards } from './handlers.js';
+import { guardObjectFast, registerDefaultHandlers, registerTypeGuards } from './handlers.js';
 import { NamingStrategy, defaultNamingStrategy } from './naming.js';
 import { HandlerRegistry } from './registry.js';
 import { BuildOptions, JsonBuildContext, SerializationOptions } from './state.js';
@@ -228,6 +228,9 @@ export class Serializer {
                 const state = new JsonBuildContext('validate', this, b, b.emptyObj(), this.typeGuards, {
                     ...contextOptions,
                     collectErrors: false,
+                    // The guard's own function body: an object guard may check
+                    // its members with early returns there.
+                    flatReturn: this.typeGuards.dispatchesOnlyTo(type, guardObjectFast),
                 });
                 return state.build(type, data);
             }) as (data: unknown) => data is T;

@@ -116,6 +116,8 @@ export interface JsonBuildContextOptions extends SerializerBuildContextOptions {
     collectUnionMemberErrors?: boolean;
     skipNaN?: boolean;
     buildOptions?: BuildOptions;
+    /** See {@link JsonBuildContext.flatReturn}. Never inherited by forks. */
+    flatReturn?: boolean;
 }
 
 /**
@@ -151,6 +153,15 @@ export class JsonBuildContext extends SerializerBuildContext {
     /** Whether to skip NaN checks on numbers (for weak/fastest mode) */
     readonly skipNaN: boolean;
 
+    /**
+     * Whether the guard for the value being built may emit early
+     * `return false` statements at the top level of the generated function
+     * instead of producing an expression. Only set by the caller that knows
+     * this holds: the root of a type guard, or an object guard building a
+     * required object member while itself flat. Forks never inherit it.
+     */
+    readonly flatReturn: boolean;
+
     /** Build-time baked options - when set, eliminate runtime checks */
     readonly buildOptions: BuildOptions;
 
@@ -173,6 +184,7 @@ export class JsonBuildContext extends SerializerBuildContext {
         this.inUnionContext = options.inUnionContext ?? false;
         this.collectUnionMemberErrors = options.collectUnionMemberErrors ?? false;
         this.skipNaN = options.skipNaN ?? false;
+        this.flatReturn = options.flatReturn ?? false;
         this.buildOptions = options.buildOptions ?? {};
     }
 
@@ -262,6 +274,53 @@ export class JsonBuildContext extends SerializerBuildContext {
             typeStack: this.typeStack,
             fnCache: this.fnCache,
             pathSegments: [...this.pathSegments, name],
+            namingStrategy: this.namingStrategy,
+            buildOptions: this.buildOptions,
+        });
+    }
+
+    /**
+     * Fork state for a required object member of a flat object guard: same
+     * path and builder, with {@link flatReturn} set.
+     */
+    withFlatReturn(): JsonBuildContext {
+        return new JsonBuildContext(this.actualDirection, this.serializer, this.b, this.optionsRef, this.registry, {
+            validation: this.validation,
+            collectErrors: this.collectErrors,
+            rejectUnknownKeys: this.rejectUnknownKeys,
+            inUnionContext: this.inUnionContext,
+            collectUnionMemberErrors: this.collectUnionMemberErrors,
+            skipNaN: this.skipNaN,
+            depth: this.depth,
+            maxDepth: this.maxDepth,
+            typeStack: this.typeStack,
+            fnCache: this.fnCache,
+            pathSegments: this.pathSegments,
+            namingStrategy: this.namingStrategy,
+            buildOptions: this.buildOptions,
+            flatReturn: true,
+        });
+    }
+
+    /**
+     * Fork state onto another builder, e.g. one building the body of a helper
+     * function (see `Builder.trySubFn`). The path is unchanged; the function
+     * cache is fresh because cached variables belong to the builder they were
+     * declared in.
+     */
+    withBuilder(b: Builder): JsonBuildContext {
+        return new JsonBuildContext(this.actualDirection, this.serializer, b, this.optionsRef, this.registry, {
+            validation: this.validation,
+            collectErrors: this.collectErrors,
+            rejectUnknownKeys: this.rejectUnknownKeys,
+            inUnionContext: this.inUnionContext,
+            collectUnionMemberErrors: this.collectUnionMemberErrors,
+            skipNaN: this.skipNaN,
+            depth: this.depth,
+            maxDepth: this.maxDepth,
+            typeStack: this.typeStack,
+            fnCache: new Map(),
+            pathSegments: this.pathSegments,
             namingStrategy: this.namingStrategy,
             buildOptions: this.buildOptions,
         });

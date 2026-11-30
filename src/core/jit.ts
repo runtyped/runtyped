@@ -884,7 +884,11 @@ class CodeGenerator {
                     // Generate the body code with v0 as the input
                     // Note: body expression uses input(0) to refer to the arg
                     const bodyCode = this.exprToCode(expr.body);
-                    this.helperFunctions.set(expr.fnId, `function ${fnName}(v0){return ${bodyCode};}`);
+                    // The body refers to its input by this generator's first input name.
+                    this.helperFunctions.set(
+                        expr.fnId,
+                        `function ${fnName}(${this.inputNames[0]}){return ${bodyCode};}`,
+                    );
                 }
                 return `${fnName}(${this.exprToCode(expr.arg)})`;
             }
@@ -1896,6 +1900,26 @@ export class Builder {
         });
     }
 
+    /**
+     * Like {@link subFn}, but only extracts a helper when that is safe: the body
+     * must be a single expression (no statements) that reads nothing but the
+     * helper's own argument, so it can live at the top of the compiled module.
+     * Returns undefined otherwise, and the caller should inline the check.
+     *
+     * Keeping each object level in its own small function matters most on
+     * JavaScriptCore (Bun, Safari): its optimizing tier only inlines callees
+     * below a small bytecode budget, so one large guard is never inlined into
+     * its callers while a chain of small ones is.
+     */
+    trySubFn<T>(arg: Ref, bodyFn: (b: Builder, input: Ref) => Ref<T>): Ref<T> | undefined {
+        const innerBuilder = new Builder(1);
+        const innerInput = innerBuilder.input(0);
+        const bodyExpr = bodyFn(innerBuilder, innerInput).expr;
+        if (innerBuilder.stmts.length > 0 || innerBuilder.nestedFnDefs.size > 0) return undefined;
+        if (!exprOnlyReads(bodyExpr, innerInput.expr)) return undefined;
+        return new Ref({ kind: 'subFn', arg: arg.expr, body: bodyExpr, fnId: _globalFnId++ });
+    }
+
     // ========== Build ==========
 
     /** Build the block (for internal use) */
@@ -2098,6 +2122,33 @@ function exprNeedsVars(expr: Expr): boolean {
         case 'subFn':
             return exprNeedsVars(expr.arg) || exprNeedsVars(expr.body);
     }
+}
+
+/**
+ * Whether `expr` is a pure expression whose only input is `allowed` (compared
+ * by identity, since every builder numbers its inputs from 0): no variables,
+ * no map blocks, and no other function's inputs.
+ */
+function exprOnlyReads(expr: unknown, allowed: Expr): boolean {
+    if (expr === null || typeof expr !== 'object') return true;
+    if (Array.isArray(expr)) return expr.every(e => exprOnlyReads(e, allowed));
+    const node = expr as Expr;
+    switch (node.kind) {
+        case 'lit':
+            return true;
+        case 'input':
+            return node === allowed;
+        case 'var':
+        case 'map':
+            return false;
+        case 'subFn':
+            // Its body was checked against its own input when it was created.
+            return exprOnlyReads(node.arg, allowed);
+    }
+    for (const value of Object.values(node)) {
+        if (!exprOnlyReads(value, allowed)) return false;
+    }
+    return true;
 }
 
 /**

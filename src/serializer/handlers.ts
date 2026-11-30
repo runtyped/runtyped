@@ -168,6 +168,15 @@ function isPlainObject(b: Builder, input: Ref): Ref<boolean> {
     return b.and(b.isType(input, 'object'), b.not(b.isNull(input)));
 }
 
+function isObjectShaped(type: Type): boolean {
+    return (
+        type.kind === ReflectionKind.objectLiteral ||
+        type.kind === ReflectionKind.class ||
+        type.kind === ReflectionKind.intersection ||
+        type.kind === ReflectionKind.tuple
+    );
+}
+
 /**
  * Push a type error when a condition is met and error collection is enabled.
  */
@@ -187,7 +196,7 @@ function pushTypeErrorWhen(
 /**
  * Check if a type's guard can use pure expression-only code (no statements).
  */
-function isPureTypeGuard(type: Type, visited: Set<Type> = new Set()): boolean {
+function isPureTypeGuard(type: Type, visited: Set<Type> = new Set(), strict = false): boolean {
     if (visited.has(type)) return true;
     visited.add(type);
 
@@ -210,14 +219,19 @@ function isPureTypeGuard(type: Type, visited: Set<Type> = new Set()): boolean {
             return true;
 
         case ReflectionKind.union:
-            return (type as TypeUnion).types.every(t => isPureTypeGuard(t, visited));
+            // Strict guards check unions of object shapes elsewhere.
+            return (type as TypeUnion).types.every(
+                t => isPureTypeGuard(t, visited, strict) && !(strict && isObjectShaped(t)),
+            );
 
         case ReflectionKind.objectLiteral: {
             const members = resolveTypeMembers(type as TypeObjectLiteral);
             for (const member of members) {
                 if (member.kind === ReflectionKind.indexSignature) return false;
                 if (isPropertyMemberType(member)) {
-                    if (!isPureTypeGuard(member.type, visited)) return false;
+                    // A strict guard counts keys, which needs every member to be required.
+                    if (strict && isOptional(member)) return false;
+                    if (!isPureTypeGuard(member.type, visited, strict)) return false;
                 }
             }
             return true;
@@ -255,7 +269,9 @@ function isPureTypeGuard(type: Type, visited: Set<Type> = new Set()): boolean {
             for (const member of members) {
                 if (member.kind === ReflectionKind.indexSignature) return false;
                 if (isPropertyMemberType(member)) {
-                    if (!isPureTypeGuard(member.type, visited)) return false;
+                    // A strict guard counts keys, which needs every member to be required.
+                    if (strict && isOptional(member)) return false;
+                    if (!isPureTypeGuard(member.type, visited, strict)) return false;
                 }
             }
             return true;
@@ -265,7 +281,7 @@ function isPureTypeGuard(type: Type, visited: Set<Type> = new Set()): boolean {
             const tupleType = type as TypeTuple;
             for (const elem of tupleType.types) {
                 if (elem.type.kind === ReflectionKind.rest) return false;
-                if (!isPureTypeGuard(elem.type, visited)) return false;
+                if (!isPureTypeGuard(elem.type, visited, strict)) return false;
             }
             return true;
         }
@@ -280,6 +296,7 @@ function isPureTypeGuard(type: Type, visited: Set<Type> = new Set()): boolean {
             return false;
 
         case ReflectionKind.intersection: {
+            if (strict) return false;
             const types = (type as any).types as Type[];
             return types.every(t => isPureTypeGuard(t, visited));
         }
@@ -852,7 +869,9 @@ function buildNumberCondition(type: Type, input: Ref, b: Builder, state: JsonBui
     let condition = b.isType(input, 'number');
 
     if (!state.skipNaN) {
-        condition = b.and(condition, b.not(b.call(Number.isNaN, input)));
+        // `x === x` is false only for NaN; unlike a call to Number.isNaN it
+        // adds nothing to the engine's inlining budget.
+        condition = b.and(condition, b.eq(input, input));
     }
 
     if (brand !== undefined) {
@@ -1823,6 +1842,14 @@ function rejectsUndefined(type: Type): boolean {
     }
 }
 
+/** Whether every own enumerable key of `obj` is in `allowed`. */
+function hasOnlyAllowedKeys(obj: object, allowed: Set<string>): boolean {
+    for (const key of Object.keys(obj)) {
+        if (!allowed.has(key)) return false;
+    }
+    return true;
+}
+
 /**
  * An && chain of checks that stops at the first failing one, even when some
  * checks need statements (e.g. loops) besides their final expression: those
@@ -1897,60 +1924,114 @@ export const guardObjectFast: JsonTypeHandler = (type, input, b, state) => {
         hasClassValidator = !!reflection.validationMethod;
     }
 
-    // Fast path: pure types without complex checks
+    // Fast path: pure types without complex checks. Strict guards take it
+    // too when a key count is enough to reject unknown keys (no optional
+    // members anywhere in the tree).
     const canUsePurePath =
         !state.collectErrors &&
         indexSignatures.length === 0 &&
-        !state.rejectUnknownKeys &&
         !hasClassValidator &&
-        isPureTypeGuard(type);
+        (state.rejectUnknownKeys ? !hasOptional && isPureTypeGuard(type, new Set(), true) : isPureTypeGuard(type));
 
-    if (canUsePurePath) {
-        // Collect all property checks - avoid starting with `true &&` for better perf
-        const checks: Ref<boolean>[] = [isObject];
+    // Flat path: at the top level of the guard's function, check each member
+    // with an early `return false`, and do the same for required object
+    // members, read once into a local. This keeps the whole guard one small
+    // flat function with no helper calls, which JavaScriptCore (Bun, Safari)
+    // can inline through deep call chains: it limits both inlining depth and
+    // callee size, and a single long && expression or a chain of helpers
+    // runs into one or the other. Checks are the same as on the paths below.
+    if (state.flatReturn && !state.collectErrors && indexSignatures.length === 0 && !hasClassValidator) {
+        const failUnless = (check: Ref<boolean>) => {
+            if (check.expr.kind === 'lit' && check.expr.value === true) return;
+            b.if_(b.not(check), () => b.return_(b.lit(false)));
+        };
+
+        failUnless(isObject);
+
+        const checkMember = (name: string, memberType: Type, isOpt: boolean, isMethod: boolean) => {
+            const memberInput = input.get(name);
+            const childState = state.forProperty(name);
+
+            if (!isOpt && state.registry.dispatchesOnlyTo(memberType, guardObjectFast)) {
+                // An object rejects undefined itself, so no presence check.
+                const local = b.let(memberInput);
+                failUnless(childState.withFlatReturn().build(memberType, local) as Ref<boolean>);
+                return;
+            }
+
+            const check = childState.build(memberType, memberInput) as Ref<boolean>;
+            if (isOpt) {
+                failUnless(b.or(b.isNullish(memberInput), check));
+            } else if (!canUsePurePath && (isMethod || !rejectsUndefined(memberType))) {
+                // The standard path also requires the key to be present.
+                failUnless(b.and(b.has(input, name), check));
+            } else {
+                failUnless(check);
+            }
+        };
 
         for (const member of members) {
             if (!isPropertyMemberType(member)) continue;
-
-            const propName = memberNameToString(member.name);
-            const propType = member.type;
-            const isOpt = isOptional(member);
-            const propInput = input.get(propName);
-
-            if (!isOpt) {
-                const childState = state.forProperty(propName);
-                checks.push(childState.build(propType, propInput) as Ref<boolean>);
-            } else {
-                const propIsNullOrUndefined = b.isNullish(propInput);
-                const childState = state.forProperty(propName);
-                const propCheck = childState.build(propType, propInput) as Ref<boolean>;
-                checks.push(b.or(propIsNullOrUndefined, propCheck));
-            }
+            checkMember(memberNameToString(member.name), member.type, isOptional(member), false);
         }
 
-        // Handle methods for object literals
         if (objType.kind === ReflectionKind.objectLiteral) {
             for (const method of methods) {
-                const methodName = memberNameToString(method.name);
-                const methodInput = input.get(methodName);
-                const isOpt = isOptional(method);
-
-                if (!isOpt) {
-                    const childState = state.forProperty(methodName);
-                    checks.push(childState.build(method, methodInput) as Ref<boolean>);
-                } else {
-                    const methodIsNullOrUndefined = b.isNullish(methodInput);
-                    const childState = state.forProperty(methodName);
-                    const methodCheck = childState.build(method, methodInput) as Ref<boolean>;
-                    checks.push(b.or(methodIsNullOrUndefined, methodCheck));
-                }
+                checkMember(memberNameToString(method.name), method, isOptional(method), true);
             }
         }
 
-        // Chain without leading `true &&` - reduces overhead
-        if (checks.length === 0) return b.lit(true);
-        if (checks.length === 1) return checks[0];
-        return checks.reduce((acc, check) => b.and(acc, check));
+        if (state.rejectUnknownKeys) {
+            if (!hasOptional) {
+                const keyCount = b.len(b.method(b.lit(Object), 'keys', input));
+                failUnless(b.eq(keyCount, b.lit(propNames.length)));
+            } else {
+                failUnless(b.call(hasOnlyAllowedKeys, input, b.lit(new Set(propNames))));
+            }
+        }
+
+        return b.lit(true);
+    }
+
+    if (canUsePurePath) {
+        const buildMemberChecks = (bb: Builder, st: JsonBuildContext, obj: Ref): Ref<boolean> | undefined => {
+            const checks: Ref<boolean>[] = [];
+            const addCheck = (name: string, memberType: Type, isOpt: boolean) => {
+                const memberInput = obj.get(name);
+                const check = st.forProperty(name).build(memberType, memberInput) as Ref<boolean>;
+                checks.push(isOpt ? bb.or(bb.isNullish(memberInput), check) : check);
+            };
+
+            for (const member of members) {
+                if (!isPropertyMemberType(member)) continue;
+                addCheck(memberNameToString(member.name), member.type, isOptional(member));
+            }
+
+            // Handle methods for object literals
+            if (objType.kind === ReflectionKind.objectLiteral) {
+                for (const method of methods) {
+                    addCheck(memberNameToString(method.name), method, isOptional(method));
+                }
+            }
+
+            if (st.rejectUnknownKeys) {
+                const keyCount = bb.len(bb.method(bb.lit(Object), 'keys', obj));
+                checks.push(bb.eq(keyCount, bb.lit(propNames.length)));
+            }
+
+            // Chain without leading `true &&` - reduces overhead
+            if (checks.length === 0) return undefined;
+            return checks.reduce((acc, check) => bb.and(acc, check));
+        };
+
+        // Check each object level in its own small helper function (as typia
+        // does) so that engines with small inlining budgets, JavaScriptCore in
+        // particular, can still inline the guard into its callers. Falls back
+        // to an inline check when the members do not form a pure expression.
+        const memberChecks =
+            b.trySubFn(input, (b2, input2) => buildMemberChecks(b2, state.withBuilder(b2), input2) ?? b2.lit(true)) ??
+            buildMemberChecks(b, state, input);
+        return memberChecks ? b.and(isObject, memberChecks) : isObject;
     }
 
     // Standard path with result variable
@@ -2184,16 +2265,7 @@ export const guardObjectFast: JsonTypeHandler = (type, input, b, state) => {
                 });
             } else {
                 const allowedKeys = new Set(propNames);
-                const checkUnknownKeys = b.call(
-                    (obj: any, allowed: Set<string>) => {
-                        for (const key of Object.keys(obj)) {
-                            if (!allowed.has(key)) return false;
-                        }
-                        return true;
-                    },
-                    input,
-                    b.lit(allowedKeys),
-                );
+                const checkUnknownKeys = b.call(hasOnlyAllowedKeys, input, b.lit(allowedKeys));
                 b.if_(b.not(checkUnknownKeys), () => {
                     b.setVar(result, b.lit(false));
                 });
@@ -3990,8 +4062,27 @@ export const guardUnionFast: JsonTypeHandler = (type, input, b, state) => {
     // Path 2: Discriminator detection — O(1) switch on discriminant property
     const disc = detectDiscriminator(unionType);
     if (disc) {
+        // Every member is an object, so a non-object (null included) can never
+        // match; checking that first also keeps the discriminator read safe.
+        const isObject = isPlainObject(b, input);
+
+        // Pure members: a pure expression (object check && ternary chain on the
+        // discriminator), so a parent object guard on its pure && path does not
+        // get statements hoisted ahead of its own object check.
+        const pure =
+            !state.collectErrors &&
+            (state.rejectUnknownKeys ? isPureTypeGuard(type, new Set(), true) : isPureTypeGuard(type));
+        if (pure) {
+            const memberState = state.forUnionMember();
+            let chain: Ref<boolean> = b.lit(false);
+            for (const [literal, memberType] of [...disc.valueToMember].reverse()) {
+                const memberCheck = memberState.build(memberType, input) as Ref<boolean>;
+                chain = b.ternary(b.eq(b.get(input, b.lit(disc.property)), b.lit(literal)), memberCheck, chain);
+            }
+            return b.and(isObject, chain);
+        }
+
         // Fast JIT switch for both error and non-error paths
-        const discValue = b.get(input, b.lit(disc.property));
         const resultVar = b.var_<boolean>(false);
 
         const cases: Array<[any, () => void]> = [];
@@ -4005,8 +4096,10 @@ export const guardUnionFast: JsonTypeHandler = (type, input, b, state) => {
             ]);
         }
 
-        b.switch_(discValue, cases, () => {
-            b.setVar(resultVar, b.lit(false));
+        b.if_(isObject, () => {
+            b.switch_(b.get(input, b.lit(disc.property)), cases, () => {
+                b.setVar(resultVar, b.lit(false));
+            });
         });
 
         const result = b.getVar(resultVar);

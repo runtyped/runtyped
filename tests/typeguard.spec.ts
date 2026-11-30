@@ -567,6 +567,172 @@ test('isStrict nested objects', () => {
     expect(isStrict<Person>({ name: 'John', address: { city: 'NYC', zip: '10001', extra: 1 } })).toEqual(false);
 });
 
+// Guards check each object level in a helper function where they can, and
+// inline the check where they cannot (e.g. optional members, for strict guards).
+// These shapes mix both within one guard.
+test('typeGuard and typeGuardStrict on mixed nested shapes', () => {
+    interface Leaf {
+        id: number;
+        note?: string;
+    }
+
+    interface Mid {
+        leaf: Leaf;
+        tag: string;
+    }
+
+    interface Root {
+        mid: Mid;
+        flag: boolean;
+    }
+
+    const valid: Root = { mid: { leaf: { id: 1 }, tag: 't' }, flag: true };
+
+    const isRoot = typeGuard<Root>();
+    const isRootStrict = typeGuardStrict<Root>();
+
+    expect(isRoot(valid)).toEqual(true);
+    expect(isRootStrict(valid)).toEqual(true);
+    expect(isRootStrict({ ...valid, mid: { ...valid.mid, leaf: { id: 1, note: 'n' } } })).toEqual(true);
+
+    // Unknown keys at each level
+    expect(isRoot({ ...valid, extra: 1 })).toEqual(true);
+    expect(isRootStrict({ ...valid, extra: 1 })).toEqual(false);
+    expect(isRootStrict({ ...valid, mid: { ...valid.mid, extra: 1 } })).toEqual(false);
+    expect(isRootStrict({ ...valid, mid: { ...valid.mid, leaf: { id: 1, extra: 1 } } })).toEqual(false);
+
+    // Wrong types and missing or null objects at each level
+    for (const guard of [isRoot, isRootStrict]) {
+        expect(guard(null)).toEqual(false);
+        expect(guard({ ...valid, mid: null })).toEqual(false);
+        expect(guard({ ...valid, mid: { ...valid.mid, leaf: null } })).toEqual(false);
+        expect(guard({ ...valid, mid: { ...valid.mid, leaf: { id: 'x' } } })).toEqual(false);
+        expect(guard({ ...valid, mid: { ...valid.mid, leaf: { id: NaN } } })).toEqual(false);
+        expect(guard({ ...valid, mid: { tag: 't' } })).toEqual(false);
+        expect(guard({ ...valid, flag: 'yes' })).toEqual(false);
+    }
+});
+
+test('typeGuard and typeGuardStrict on discriminated unions never throw', () => {
+    type Either = { kind: 'a'; a: number } | { kind: 'b'; b: string };
+    type EitherOpt = { kind: 'a'; a?: number } | { kind: 'b'; b: string };
+
+    interface Root {
+        either: Either;
+        flag: boolean;
+    }
+
+    interface Nested {
+        inner: { either: Either; opt: EitherOpt };
+        flag: boolean;
+    }
+
+    const bad = [null, undefined, 1, 'x', true];
+
+    const guards = [typeGuard<Root>(), typeGuardStrict<Root>()];
+    for (const guard of guards) {
+        expect(guard({ either: { kind: 'a', a: 1 }, flag: true })).toEqual(true);
+        expect(guard({ either: { kind: 'b', b: 'x' }, flag: true })).toEqual(true);
+        expect(guard({ either: { kind: 'a', b: 'x' }, flag: true })).toEqual(false);
+        expect(guard({ either: { kind: 'c' }, flag: true })).toEqual(false);
+        expect(guard({ either: {}, flag: true })).toEqual(false);
+        for (const v of bad) {
+            expect(guard(v)).toEqual(false);
+            expect(guard({ either: v, flag: true })).toEqual(false);
+        }
+    }
+
+    const nestedGuards = [typeGuard<Nested>(), typeGuardStrict<Nested>()];
+    const valid: Nested = { inner: { either: { kind: 'a', a: 1 }, opt: { kind: 'a' } }, flag: true };
+    for (const guard of nestedGuards) {
+        expect(guard(valid)).toEqual(true);
+        expect(guard({ ...valid, inner: { ...valid.inner, opt: { kind: 'b', b: 'x' } } })).toEqual(true);
+        expect(guard({ ...valid, inner: { ...valid.inner, opt: { kind: 'b' } } })).toEqual(false);
+        for (const v of bad) {
+            expect(guard(v)).toEqual(false);
+            expect(guard({ ...valid, inner: v })).toEqual(false);
+            expect(guard({ ...valid, inner: { ...valid.inner, either: v } })).toEqual(false);
+            expect(guard({ ...valid, inner: { ...valid.inner, opt: v } })).toEqual(false);
+        }
+    }
+
+    // Top-level union, and error-collecting validation
+    for (const guard of [typeGuard<Either>(), typeGuardStrict<Either>()]) {
+        expect(guard({ kind: 'b', b: 'x' })).toEqual(true);
+        for (const v of bad) expect(guard(v)).toEqual(false);
+    }
+    expect(() => assert<Root>({ either: null, flag: true })).toThrow();
+    expect(() => assert<Root>(null)).toThrow();
+});
+
+// Object guards at the top of a guard function check their members with
+// early returns, nested required objects included. These shapes mix that
+// with members that are checked on the other paths.
+test('typeGuard and typeGuardStrict with early-return object checks', () => {
+    interface Tree {
+        label: string & MinLength<2>;
+        children: Tree[];
+    }
+
+    interface Doc {
+        title: string & MinLength<3>;
+        count: number & Positive;
+        when: Date;
+        tags: string[];
+        meta: { a: any; b: { c: number } };
+        extra?: { d: string };
+        maybe: { e: boolean } | null;
+        tree: Tree;
+        run(): void;
+    }
+
+    const valid = (): Doc => ({
+        title: 'abc',
+        count: 2,
+        when: new Date(0),
+        tags: ['x'],
+        meta: { a: 1, b: { c: 1 } },
+        maybe: null,
+        tree: { label: 'ab', children: [{ label: 'cd', children: [] }] },
+        run() {},
+    });
+
+    const isDoc = typeGuard<Doc>();
+    const isDocStrict = typeGuardStrict<Doc>();
+
+    expect(isDoc(valid())).toEqual(true);
+    expect(isDoc({ ...valid(), extra: { d: 'x' }, maybe: { e: true } })).toEqual(true);
+    expect(isDocStrict(valid())).toEqual(true);
+    expect(isDoc({ ...valid(), other: 1 })).toEqual(true);
+    expect(isDocStrict({ ...valid(), other: 1 })).toEqual(false);
+    expect(isDocStrict({ ...valid(), meta: { a: 1, b: { c: 1, other: 1 } } })).toEqual(false);
+
+    const invalid: unknown[] = [
+        null,
+        undefined,
+        'doc',
+        [],
+        { ...valid(), title: 'ab' },
+        { ...valid(), count: -1 },
+        { ...valid(), count: NaN },
+        { ...valid(), when: '1970-01-01' },
+        { ...valid(), tags: [1] },
+        { ...valid(), meta: null },
+        { ...valid(), meta: { a: 1, b: null } },
+        { ...valid(), meta: { a: 1, b: { c: 'x' } } },
+        { ...valid(), extra: { d: 1 } },
+        { ...valid(), maybe: { e: 'x' } },
+        { ...valid(), tree: { label: 'a', children: [] } },
+        { ...valid(), tree: { label: 'ab', children: [{ label: 'c', children: [] }] } },
+        { ...valid(), tree: null },
+        { ...valid(), run: 1 },
+    ];
+    for (const value of invalid) {
+        expect(isDoc(value)).toEqual(false);
+        expect(isDocStrict(value)).toEqual(false);
+    }
+});
+
 test('isStrict vs is comparison', () => {
     interface Model {
         name: string;
